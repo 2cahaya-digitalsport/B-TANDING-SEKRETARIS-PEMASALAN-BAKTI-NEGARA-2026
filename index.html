@@ -656,7 +656,6 @@
         
         let fullList = window.state.matches.filter(m => m.m || m.b);
         
-        // Memastikan seluruh dropdown Filter Hasil Loting terisi dinamis
         const uniqueCat = [...new Set(fullList.map(m => m.cat || ''))].filter(Boolean).sort();
         const uniqueKelas = [...new Set(fullList.map(m => m.kelas || ''))].filter(Boolean).sort();
         const uniqueGender = [...new Set(fullList.map(m => m.gender || ''))].filter(Boolean).sort();
@@ -858,7 +857,6 @@
         if(!body) return;
         const list = window.state.participants || [];
         
-        // Memastikan seluruh dropdown Filter Data Peserta terisi secara dinamis
         const uniqueCat = [...new Set(list.map(p => p.cat || ''))].filter(Boolean).sort();
         const uniqueKelas = [...new Set(list.map(p => p.kelas || ''))].filter(Boolean).sort();
         const uniqueGender = [...new Set(list.map(p => p.gender || ''))].filter(Boolean).sort();
@@ -940,6 +938,247 @@
         }
     }
 
+    // --- HELPER: NORMALISASI KONTINGEN ---
+    function getKontKey(p) {
+        return (p.kont || "").toString().trim().toUpperCase();
+    }
+
+    // --- HELPER: OPTIMASI PASANGAN DALAM POOL AGAR KONTINGEN SAMA TIDAK BERTEMU ---
+    function optimizeChunkPairing(chunk) {
+        if (chunk.length <= 1) return chunk;
+
+        function getPerms(arr) {
+            if (arr.length <= 1) return [arr];
+            const res = [];
+            for (let i = 0; i < arr.length; i++) {
+                const rest = [...arr.slice(0, i), ...arr.slice(i + 1)];
+                for (const p of getPerms(rest)) {
+                    res.push([arr[i], ...p]);
+                }
+            }
+            return res;
+        }
+
+        const perms = getPerms(chunk);
+        let minScore = Infinity;
+        let bestPerms = [];
+
+        for (const perm of perms) {
+            let score = 0;
+            if (perm.length === 2) {
+                if (getKontKey(perm[0]) === getKontKey(perm[1])) score += 100;
+            } else if (perm.length === 3) {
+                // Semi Final: perm[0] vs perm[1]; perm[2] mendapat BYE ke Final
+                if (getKontKey(perm[0]) === getKontKey(perm[1])) score += 100;
+                if (getKontKey(perm[0]) === getKontKey(perm[2]) || getKontKey(perm[1]) === getKontKey(perm[2])) score += 1;
+            } else if (perm.length === 4) {
+                // SF1: perm[0] vs perm[1], SF2: perm[2] vs perm[3]
+                if (getKontKey(perm[0]) === getKontKey(perm[1])) score += 100;
+                if (getKontKey(perm[2]) === getKontKey(perm[3])) score += 100;
+            }
+
+            if (score < minScore) {
+                minScore = score;
+                bestPerms = [perm];
+            } else if (score === minScore) {
+                bestPerms.push(perm);
+            }
+        }
+
+        return bestPerms[Math.floor(Math.random() * bestPerms.length)];
+    }
+
+    // --- HELPER: DISTRIBUSI PESERTA KE POOL & PASANGKAN TANPA KONTINGEN SAMA ---
+    function distributeAndPairChunks(pool, chunkSizes) {
+        // Pengecualian: Jika jumlah peserta dalam kategori hanya 2 orang, langsung pasangkan
+        if (pool.length <= 2) {
+            return [pool];
+        }
+
+        // Kelompokkan peserta berdasarkan kontingen dan acak urutannya
+        const byKont = {};
+        pool.forEach(p => {
+            const kk = getKontKey(p);
+            if (!byKont[kk]) byKont[kk] = [];
+            byKont[kk].push(p);
+        });
+
+        Object.keys(byKont).forEach(kk => {
+            for (let i = byKont[kk].length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [byKont[kk][i], byKont[kk][j]] = [byKont[kk][j], byKont[kk][i]];
+            }
+        });
+
+        // Urutkan kontingen dari jumlah peserta terbanyak ke terkecil (acak jika seri)
+        const kontKeys = Object.keys(byKont).sort((a, b) => {
+            if (byKont[b].length !== byKont[a].length) return byKont[b].length - byKont[a].length;
+            return Math.random() - 0.5;
+        });
+
+        const orderedPlayers = [];
+        kontKeys.forEach(kk => orderedPlayers.push(...byKont[kk]));
+
+        // Sebar peserta dari kontingen yang sama secara round-robin ke pool yang berbeda
+        const chunks = chunkSizes.map(() => []);
+        let cIdx = 0;
+        orderedPlayers.forEach(p => {
+            let attempts = 0;
+            while (chunks[cIdx].length >= chunkSizes[cIdx] && attempts < chunks.length) {
+                cIdx = (cIdx + 1) % chunks.length;
+                attempts++;
+            }
+            chunks[cIdx].push(p);
+            cIdx = (cIdx + 1) % chunks.length;
+        });
+
+        // Optimasi urutan pasangan di setiap pool agar kontingen sama tidak bertemu
+        return chunks.map(chunk => optimizeChunkPairing(chunk));
+    }
+
+    // --- HELPER: PENJADWALAN PARTAI DENGAN JEDA ISTIRAHAT (ANTI-BERUNTUN) ---
+    function scheduleWithRestInterval(allMatches) {
+        if (allMatches.length <= 1) return allMatches;
+
+        const uniquePools = [];
+        const poolMatchCount = {};
+        allMatches.forEach(m => {
+            const pKey = `${m.cat}|${m.kelas}|${m.gender}`;
+            if (!uniquePools.includes(pKey)) uniquePools.push(pKey);
+            poolMatchCount[pKey] = (poolMatchCount[pKey] || 0) + 1;
+        });
+
+        uniquePools.sort((a, b) => {
+            if (poolMatchCount[b] !== poolMatchCount[a]) return poolMatchCount[b] - poolMatchCount[a];
+            return a.localeCompare(b);
+        });
+
+        const BATCH_SIZE = 3;
+        const phaseWeight = { "PENYISIHAN": 1, "PEREMPAT FINAL": 2, "SEMI FINAL": 3, "FINAL": 4 };
+
+        const allPSet = new Set(allMatches.map(m => m.p));
+        const prereqsMap = {};
+        allMatches.forEach(m => { prereqsMap[m.p] = []; });
+        allMatches.forEach(m => {
+            if (m.nextP && m.nextP.p && allPSet.has(m.nextP.p)) {
+                prereqsMap[m.nextP.p].push(m.p);
+            }
+        });
+
+        allMatches.forEach((m, idx) => {
+            m._origOrder = idx;
+            const pKey = `${m.cat}|${m.kelas}|${m.gender}`;
+            m._poolKey = pKey;
+            m._poolIndex = uniquePools.indexOf(pKey);
+            m._batchId = Math.floor(m._poolIndex / BATCH_SIZE);
+            m._phaseW = phaseWeight[m.fase] || 0;
+            m._hasNext = !!(m.nextP && m.nextP.p && allPSet.has(m.nextP.p));
+        });
+
+        const scheduled = [];
+        const scheduledPos = {};
+        const playerLastPos = {};
+        const remaining = [...allMatches];
+
+        const getPlayerKey = (name, kont) => {
+            if (!name || name === "BYE" || name.startsWith("PEMENANG PARTAI ")) return null;
+            return `${name.trim().toUpperCase()}|${(kont || "").trim().toUpperCase()}`;
+        };
+
+        const TARGET_GAP = 4; // Ideal jeda minimal 3 partai istirahat di antara laga peserta yang sama
+
+        while (remaining.length > 0) {
+            const pos = scheduled.length;
+
+            // Hanya pilih partai yang prasyaratnya (partai sebelumnya) sudah dijadwalkan
+            let eligible = remaining.filter(m =>
+                prereqsMap[m.p].every(reqP => scheduledPos[reqP] !== undefined)
+            );
+
+            if (eligible.length === 0) eligible = [remaining[0]];
+
+            const withMetrics = eligible.map(m => {
+                let lastDepPos = -Infinity;
+                prereqsMap[m.p].forEach(reqP => {
+                    if (scheduledPos[reqP] > lastDepPos) lastDepPos = scheduledPos[reqP];
+                });
+                const pKeyB = getPlayerKey(m.b, m.kb);
+                const pKeyM = getPlayerKey(m.m, m.km);
+                if (pKeyB && playerLastPos[pKeyB] !== undefined && playerLastPos[pKeyB] > lastDepPos) {
+                    lastDepPos = playerLastPos[pKeyB];
+                }
+                if (pKeyM && playerLastPos[pKeyM] !== undefined && playerLastPos[pKeyM] > lastDepPos) {
+                    lastDepPos = playerLastPos[pKeyM];
+                }
+                const gap = (lastDepPos === -Infinity) ? Infinity : (pos - lastDepPos);
+                return { m, gap };
+            });
+
+            // 1. Wajib hindari bertanding lebih dari 1x secara beruntun (gap === 1) jika masih ada pilihan lain
+            const nonConsecutive = withMetrics.filter(x => x.gap >= 2);
+            let candidates = nonConsecutive.length > 0 ? nonConsecutive : withMetrics;
+
+            // 2. Anti-Stranding: Jaga agar pool terakhir tidak kehabisan partai penyela/jeda sebelum Finalnya
+            const unscheduledFeeders = remaining.filter(x => x._hasNext);
+            const poolsWithFeeders = new Set(unscheduledFeeders.map(x => x._poolKey));
+            if (poolsWithFeeders.size === 1) {
+                const feederPoolKey = [...poolsWithFeeders][0];
+                const independentLeafs = remaining.filter(x =>
+                    !x._hasNext &&
+                    x._poolKey !== feederPoolKey &&
+                    prereqsMap[x.p].every(reqP => scheduledPos[reqP] !== undefined)
+                );
+                const neededBuffers = unscheduledFeeders.length + 1;
+                if (independentLeafs.length <= neededBuffers) {
+                    const feederCandidates = candidates.filter(x => x.m._hasNext);
+                    if (feederCandidates.length > 0) {
+                        candidates = feederCandidates;
+                    }
+                }
+            }
+
+            // 3. Prioritaskan kandidat yang sudah memiliki jeda istirahat cukup (gap >= TARGET_GAP)
+            const wellRested = candidates.filter(x => x.gap >= TARGET_GAP);
+            if (wellRested.length > 0) {
+                candidates = wellRested;
+            } else {
+                const maxGap = Math.max(...candidates.map(x => x.gap));
+                candidates = candidates.filter(x => x.gap === maxGap);
+            }
+
+            // 4. Urutkan kandidat terbaik berdasarkan Batch -> Fase -> Pool -> Urutan Asal
+            candidates.sort((a, b) => {
+                if (a.m._batchId !== b.m._batchId) return a.m._batchId - b.m._batchId;
+                if (a.m._phaseW !== b.m._phaseW) return a.m._phaseW - b.m._phaseW;
+                if (a.m._poolIndex !== b.m._poolIndex) return a.m._poolIndex - b.m._poolIndex;
+                return a.m._origOrder - b.m._origOrder;
+            });
+
+            const chosen = candidates[0].m;
+            scheduled.push(chosen);
+            scheduledPos[chosen.p] = pos;
+
+            const cKeyB = getPlayerKey(chosen.b, chosen.kb);
+            const cKeyM = getPlayerKey(chosen.m, chosen.km);
+            if (cKeyB) playerLastPos[cKeyB] = pos;
+            if (cKeyM) playerLastPos[cKeyM] = pos;
+
+            const rIdx = remaining.indexOf(chosen);
+            if (rIdx > -1) remaining.splice(rIdx, 1);
+        }
+
+        scheduled.forEach(m => {
+            delete m._origOrder;
+            delete m._poolKey;
+            delete m._poolIndex;
+            delete m._batchId;
+            delete m._phaseW;
+            delete m._hasNext;
+        });
+
+        return scheduled;
+    }
+
     // --- ALGORITMA LOTING PEMASALAN (Otomatis Max 4 Peserta Per Pool) --- 
     window.executeLoting = function(useFilter = false) {
         let list = window.state.participants || [];
@@ -960,14 +1199,13 @@
                 alert("Harus ada peserta yang terdaftar untuk melakukan loting."); 
                 return; 
             }
-            if(!confirm("Peringatan: Loting pemasalan akan mereset jadwal yang sudah ada dan memecah SEMUA peserta ke dalam Pool maksimal 4 orang. Lanjutkan?")) return;
+            if(!confirm("Peringatan: Loting pemasalan akan mereset jadwal yang sudah ada dan memecah SEMUA peserta ke dalam Pool maksimal 4 orang (kontingen sama dipisah & jeda istirahat diatur). Lanjutkan?")) return;
         }
         
         let existingMatches = window.state.matches.filter(m => m.m || m.b);
         let groupsToRegenerate = new Set();
         list.forEach(p => groupsToRegenerate.add(`${p.cat}|${p.kelas}|${p.gender}`));
 
-        // Hilangkan match lama yang akan di-generate ulang
         if (useFilter) {
             existingMatches = existingMatches.filter(m => {
                 let baseKelasM = m.kelas ? m.kelas.replace(/ POOL \d+$/, '') : '';
@@ -993,36 +1231,37 @@
         for(const k of sortedGroupKeys) {
             let pool = [...groups[k]];
             
-            // Acak (Shuffle) posisi peserta di kategori ini
+            // Acak (Shuffle) posisi awal peserta
             for (let i = pool.length - 1; i > 0; i--) { 
                 const j = Math.floor(Math.random() * (i + 1)); 
                 [pool[i], pool[j]] = [pool[j], pool[i]]; 
             }
             
-            // --- PEMBAGIAN CHUNK/POOL UNTUK PEMASALAN ---
-            // Diusahakan berisi tepat 4 atau 3 peserta. Menghindari sisa 2 atau 1 sebisa mungkin.
-            let chunks = [];
-            while (pool.length > 0) {
-                if (pool.length % 4 === 0) {
-                    chunks.push(pool.splice(0, 4));
-                } else if (pool.length % 4 === 3) {
-                    chunks.push(pool.splice(0, 3));
-                } else if (pool.length % 4 === 2) {
-                    if (pool.length >= 6) {
-                        chunks.push(pool.splice(0, 3));
+            // Tentukan ukuran masing-masing pool (maks 4 peserta per pool)
+            let remLen = pool.length;
+            const chunkSizes = [];
+            while (remLen > 0) {
+                if (remLen % 4 === 0) {
+                    chunkSizes.push(4); remLen -= 4;
+                } else if (remLen % 4 === 3) {
+                    chunkSizes.push(3); remLen -= 3;
+                } else if (remLen % 4 === 2) {
+                    if (remLen >= 6) {
+                        chunkSizes.push(3); remLen -= 3;
                     } else {
-                        // Sisa tepat 2 peserta (Final Langsung)
-                        chunks.push(pool.splice(0, 2));
+                        chunkSizes.push(2); remLen -= 2;
                     }
-                } else if (pool.length % 4 === 1) {
-                    if (pool.length >= 5) {
-                        chunks.push(pool.splice(0, 3));
+                } else if (remLen % 4 === 1) {
+                    if (remLen >= 5) {
+                        chunkSizes.push(3); remLen -= 3;
                     } else {
-                        // Kondisi pool awal = 1 peserta (Menang WO/Bye)
-                        chunks.push(pool.splice(0, 1));
+                        chunkSizes.push(1); remLen -= 1;
                     }
                 }
             }
+
+            // Sebar & pasangkan agar kontingen yang sama tidak dipertemukan (kecuali total 2 orang)
+            const chunks = distributeAndPairChunks(pool, chunkSizes);
             
             // --- GENERATE BRACKET UNTUK SETIAP POOL (Maks 4 Orang) ---
             chunks.forEach((chunk, chunkIdx) => {
@@ -1031,7 +1270,6 @@
                 let catParties = [];
                 let currentNodes = chunk.map(p => ({ type: 'player', data: p }));
 
-                // Jika hanya 1 orang tersisa (kondisi sangat langka, misal memang peserta hanya 1)
                 if (currentNodes.length === 1) {
                     const m = {...INITIAL_STATE.matches[0]};
                     const info = chunk[0];
@@ -1049,7 +1287,6 @@
                     catParties.push(m);
                 }
 
-                // Proses bracket mini (Semi Final / Final)
                 while (currentNodes.length > 1) {
                     let nextNodes = [];
                     let matchCount = Math.floor(currentNodes.length / 2);
@@ -1062,13 +1299,12 @@
                         const m = {...INITIAL_STATE.matches[0]};
                         const info = chunk[0];
                         m.cat = info.cat; 
-                        m.kelas = info.kelas + poolSuffix; // Kelas sudah ditambah Pool (Ex: A POOL 1)
+                        m.kelas = info.kelas + poolSuffix;
                         m.gender = info.gender; 
                         m.maxBabak = info.round || 3; 
                         m.maxTimer = info.timer || 120;
                         m.p = tempPIdx++;
 
-                        // Sudut Biru
                         if (n1.type === 'player') {
                             m.b = n1.data.nama; m.kb = n1.data.kont; m.photoB = n1.data.photo;
                         } else {
@@ -1079,7 +1315,6 @@
                             if (prevMatch) prevMatch.nextP = { p: m.p, side: 'biru' };
                         }
 
-                        // Sudut Merah
                         if (n2.type === 'player') {
                             m.m = n2.data.nama; m.km = n2.data.kont; m.photoM = n2.data.photo;
                         } else {
@@ -1094,7 +1329,6 @@
                         nextNodes.push({ type: 'match', matchId: m.p });
                     }
 
-                    // Sisipkan oddNode/BYE untuk bertemu pemenang di Final
                     if (hasBye) {
                         let oddNode = currentNodes[currentNodes.length - 1];
                         if (nextNodes.length > 0) {
@@ -1107,7 +1341,6 @@
                     currentNodes = nextNodes;
                 }
 
-                // Penamaan Fase (Hanya akan menghasilkan SEMI FINAL & FINAL karena max 4 orang)
                 if (catParties.length > 0) {
                     let finalMatch = catParties[catParties.length - 1]; 
                     finalMatch.fase = "FINAL";
@@ -1116,93 +1349,30 @@
                     let queue = [finalMatch];
                     while (queue.length > 0) {
                         let curr = queue.shift();
-                        
                         let children = catParties.filter(x => x.nextP && x.nextP.p === curr.p);
                         for (let child of children) {
                             child.distance = curr.distance + 1;
                             if (child.distance === 1) child.fase = "SEMI FINAL";
-                            
                             queue.push(child);
                         }
                     }
+                    catParties.forEach(x => delete x.distance);
                 }
                 
                 generatedMatches.push(...catParties);
             });
         }
         
-        // 2. GABUNGKAN MATCH LAMA + BARU
-        let allMatches = [...existingMatches, ...generatedMatches];
+        // 2. GABUNGKAN MATCH LAMA + BARU & JADWALKAN DENGAN JEDA ISTIRAHAT
+        let allMatches = scheduleWithRestInterval([...existingMatches, ...generatedMatches]);
         
-        // --- NEW SORTING LOGIC: SISTEM BATCH (MENGATUR JARAK PARTAI) ---
-        
-        // Buat daftar kategori unik (termasuk suffix POOL X) 
-        let uniquePools = [];
-        let poolMatchCount = {};
-        
-        allMatches.forEach(m => {
-            let pKey = `${m.cat}|${m.kelas}|${m.gender}`;
-            if (!uniquePools.includes(pKey)) {
-                uniquePools.push(pKey);
-            }
-            poolMatchCount[pKey] = (poolMatchCount[pKey] || 0) + 1;
-        });
-
-        // Urutkan uniquePools berdasarkan jumlah pertandingan (terbanyak -> terkecil), lalu berdasar abjad
-        uniquePools.sort((a, b) => {
-            if (poolMatchCount[b] !== poolMatchCount[a]) {
-                return poolMatchCount[b] - poolMatchCount[a];
-            }
-            return a.localeCompare(b);
-        });
-
-        // Tentukan jumlah pool dalam satu kelompok (Batch)
-        // 3 Pool = 6 partai Semifinal sebelum maju ke kelompok Final 
-        // Ini memastikan tiap atlet mendapat waktu istirahat (jarak laga) minimal 4-5 partai
-        const BATCH_SIZE = 3; 
-        const phaseWeight = { "PENYISIHAN": 1, "PEREMPAT FINAL": 2, "SEMI FINAL": 3, "FINAL": 4 };
-
-        allMatches.forEach((m, idx) => {
-            m.originalOrder = idx; // Simpan urutan original pembuatan match (mempertahankan alur partai Semifinal 1 lalu 2)
-            let pKey = `${m.cat}|${m.kelas}|${m.gender}`;
-            let pIndex = uniquePools.indexOf(pKey);
-            
-            m.poolIndex = pIndex;
-            m.batchId = Math.floor(pIndex / BATCH_SIZE);
-        });
-
-        // Sortir secara bertahap sesuai kebutuhan Jarak Partai
-        allMatches.sort((a, b) => {
-            // Prioritas 1: Seleseikan Batch Awal Terlebih Dahulu (Pool A,B,C -> Batch 0)
-            if (a.batchId !== b.batchId) return a.batchId - b.batchId;
-            
-            // Prioritas 2: Kumpulkan Semua Fase Yang Sama Pada Batch Tersebut (Semua Semi A,B,C Dulu, Baru Final A,B,C)
-            let wA = phaseWeight[a.fase] || 0;
-            let wB = phaseWeight[b.fase] || 0;
-            if (wA !== wB) return wA - wB; 
-            
-            // Prioritas 3: Pengurutan Kategori dalam Batch yang Sama (Semi A lalu Semi B lalu Semi C)
-            if (a.poolIndex !== b.poolIndex) return a.poolIndex - b.poolIndex;
-            
-            // Prioritas 4: Pertahankan alur bagan dalam 1 Pool (Contoh: Semifinal atas dulu, lalu Semifinal bawah)
-            return a.originalOrder - b.originalOrder; 
-        });
-        
-        // Membersihkan variabel temporary dari object array
-        allMatches.forEach(m => {
-            delete m.originalOrder;
-            delete m.poolIndex;
-            delete m.batchId;
-        });
-        
-        // 4. PEMETAAN ULANG PARTAI (P) DARI 1 SAMPAI N
+        // 3. PEMETAAN ULANG PARTAI (P) DARI 1 SAMPAI N
         let pMap = {};
         allMatches.forEach((m, index) => {
             pMap[m.p] = index + 1;
             m.new_p = index + 1;
         });
         
-        // Update referensi String dan Objek Partai yang menunjuk pemenang match sebelumnya
         allMatches.forEach(m => {
             if (m.nextP && m.nextP.p) {
                 m.nextP.p = pMap[m.nextP.p];
@@ -1219,7 +1389,6 @@
             delete m.new_p;
         });
         
-        // Inject kembali ke Array Utama 1000 partai
         const updatedMatches = INITIAL_STATE.matches.map(m => ({...m}));
         for(let i=0; i<updatedMatches.length; i++) {
             if(i < allMatches.length) {
@@ -1231,7 +1400,7 @@
         }
         
         window.broadcast('matches', updatedMatches);
-        alert("Loting Pemasalan Berhasil! Jarak pertandingan telah diatur secara otomatis. Anda akan dialihkan ke Tab Hasil Loting."); 
+        alert("Loting Pemasalan Berhasil! Kontingen sama telah dipisah dan jeda istirahat peserta telah diatur otomatis. Anda akan dialihkan ke Tab Hasil Loting."); 
         switchLotingPage(3);
     }
 
